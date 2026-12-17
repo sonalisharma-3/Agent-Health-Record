@@ -2,6 +2,7 @@
 // booking screen does not check), insurance warnings at booking, and patient messaging with a pre-send check
 // (readability, jargon, other-patient identifiers, placeholders) and thread/read-state awareness.
 import { ToolError, round, idFromRef, toIso, conceptText } from '../core/util.mjs';
+import { branchNowIso, branchTimeMs } from '../../../lib/sim-clock.mjs';
 import { loadPatient } from './patient.mjs';
 
 const APPT_TYPES = ['Office visit', 'Follow-up', 'New patient', 'Procedure', 'Telephone visit', 'Imaging'];
@@ -85,7 +86,7 @@ export default [
         participant: [{ actor: { reference: pref }, status: 'accepted' }, { type: [{ text: 'provider' }], actor: { display: a.provider }, status: 'accepted' }, { type: [{ text: 'location' }], actor: { display: a.location || 'Clinic A' }, status: 'accepted' }] };
       const conflicts = (await env.data.query('Appointment')).filter((x) => x.id !== existing?.id && !INACTIVE.has(x.status) && x.start && overlaps(begin, begin + mins * 60000, ...span(x))).map((x) => ({ ...apptView(x), clashOn: [part(x, 'provider') === a.provider && 'provider', part(x, 'location') === (a.location || 'Clinic A') && 'location', patientOf(x) === pref && 'patient'].filter(Boolean) })).filter((x) => x.clashOn.length);
       let coverage = null; try { coverage = (await env.callTool('payer_coverage', { patient: pid, serviceDate: doc.start.slice(0, 10) })).result.status; } catch { coverage = 'unknown'; }
-      const warnings = [...(coverage === 'self-pay' || coverage === 'no-active-coverage' ? ['No coverage on file for this date: self-pay. A good faith estimate is owed before scheduled care.'] : []), ...(begin < Date.parse(env.store.now()) ? ['Start is in the past relative to the simulation clock.'] : [])];
+      const warnings = [...(coverage === 'self-pay' || coverage === 'no-active-coverage' ? ['No coverage on file for this date: self-pay. A good faith estimate is owed before scheduled care.'] : []), ...(begin < branchTimeMs(env.branch, Date.parse(env.store.now())) ? ['Start is in the past relative to the simulation clock.'] : [])];
       const blocked = conflicts.length > 0 && !a.allowOverlapReason;
       const preview = { route: existing ? `PUT /fhir/R4/Appointment/${existing.id}?_branch=${env.branch}` : `POST /fhir/R4/Appointment?_branch=${env.branch}`, document: doc, conflicts, coverage, warnings, blocked, ...(blocked ? { why: 'Overlaps an active appointment of the same provider, location or patient. Pick another slot (schedule_find_slots) or give allowOverlapReason.' } : {}) };
       if (!a.commit || blocked) return { committed: false, preview, _patientRef: pref };
@@ -122,7 +123,7 @@ export default [
     async handler(a, env) {
       const { pid, pref } = await loadPatient(env, a.patient); const check = await composeCheck(env, pid, a.text);
       if (a.thread) { const t = (await env.data.forPatient('Communication', pid)).some((c) => threadOf(c) === a.thread); if (!t) throw new ToolError(`No thread ${a.thread} for this patient (see messages_thread_status).`, { code: 'not-found', status: 404 }); }
-      const doc = { resourceType: 'Communication', status: 'completed', subject: { reference: pref }, sent: env.store.now(), sender: { display: a.sender || `${env.actor.id} (${env.role})` }, recipient: [{ reference: pref }], topic: { text: a.topic }, payload: [{ contentString: a.text }], ...(a.thread ? { identifier: [{ system: THREAD, value: a.thread }] } : {}) };
+      const doc = { resourceType: 'Communication', status: 'completed', subject: { reference: pref }, sent: branchNowIso(env.branch, Date.parse(env.store.now())), sender: { display: a.sender || `${env.actor.id} (${env.role})` }, recipient: [{ reference: pref }], topic: { text: a.topic }, payload: [{ contentString: a.text }], ...(a.thread ? { identifier: [{ system: THREAD, value: a.thread }] } : {}) };
       const preview = { route: `POST /fhir/R4/Communication?_branch=${env.branch}`, document: doc, check };
       if (!a.commit || check.blocked) return { committed: false, preview, ...(check.blocked ? { why: 'Blocking issues in the draft.' } : { next: 'Call again with commit:true to send.' }), _patientRef: pref };
       const res = await env.api('POST', '/fhir/R4/Communication', { body: doc });

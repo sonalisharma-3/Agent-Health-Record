@@ -4,18 +4,29 @@
 import { ToolError, round, norm, similarity, idFromRef, toIso, ctMs, conceptText, codings, decodeB64 } from '../core/util.mjs';
 import { LOINC_XWALK, SYNONYMS, PANEL_GROUPS } from '../core/clinical.mjs';
 import { LABS, PANELS, IMAGING, PROCEDURES, PATHOLOGY, MEDICATIONS, PROBLEMS, SYSTEMS } from '../../../lib/catalog.mjs';
+import { branchNowIso } from '../../../lib/sim-clock.mjs';
 import { orderModeRequired } from '../../../lib/roles.mjs';
 import { loadPatient } from './patient.mjs';
 
+const slugCode = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64);
+const inferOrderCategory = (text, chosen) => {
+  if (chosen && chosen !== 'auto') return chosen;
+  if (/\b(referral|consult|evaluation|specialist|clinic)\b/i.test(text)) return 'referral';
+  if (/\b(biopsy|pathology|cytology|histopath|immunofluorescence)\b/i.test(text)) return 'pathology';
+  if (/\b(ct|cta|hrct|ldct|mri|mr\b|mra|mrcp|xr|x-?ray|ultrasound|\bus\b|doppler|duplex|dxa|dexa|pet|mammogram|echo|echocardiogram|elastography|fibroscan|radiograph|tomograph)\b/i.test(text)) return 'imaging';
+  if (/\b(ecg|ekg|holter|zio|colonoscopy|egd|endoscopy|spirometry|pft|audiogram|polysomnography|sleep study|emg|eeg|phlebotomy|admission|telemetry)\b/i.test(text)) return 'procedure';
+  return 'laboratory';
+};
 const ORDERABLE = () => [
-  ...PANELS.map((x) => ({ kind: 'panel', category: 'laboratory', code: x.code, system: SYSTEMS.loinc, display: x.name, short: x.short, components: x.components })),
-  ...LABS.map((x) => ({ kind: 'lab', category: 'laboratory', code: x.code, system: SYSTEMS.loinc, display: x.name, unit: x.unit })),
-  ...IMAGING.map((x) => ({ kind: 'imaging', category: 'imaging', code: x.code, system: SYSTEMS.loinc, display: x.name, modality: x.modality, bodySite: x.bodySite })),
-  ...PATHOLOGY.map((x) => ({ kind: 'pathology', category: 'pathology', code: x.code, system: SYSTEMS.loinc, display: x.name, specimen: x.specimen })),
-  ...PROCEDURES.map((x) => ({ kind: 'procedure', category: x.category, code: x.code, system: SYSTEMS.loinc, display: x.name })),
+  ...PANELS.map((x) => ({ kind: 'panel', category: 'laboratory', code: x.code, system: x.system || SYSTEMS.loinc, display: x.name, short: x.short, components: x.components })),
+  ...LABS.map((x) => ({ kind: 'lab', category: 'laboratory', code: x.code, system: x.system || SYSTEMS.loinc, display: x.name, unit: x.unit })),
+  ...IMAGING.map((x) => ({ kind: 'imaging', category: 'imaging', code: x.code, system: x.system || SYSTEMS.loinc, display: x.name, modality: x.modality, bodySite: x.bodySite })),
+  ...PATHOLOGY.map((x) => ({ kind: 'pathology', category: 'pathology', code: x.code, system: x.system || SYSTEMS.loinc, display: x.name, specimen: x.specimen })),
+  ...PROCEDURES.map((x) => ({ kind: 'procedure', category: x.category, code: x.code, system: x.system || SYSTEMS.localOrder, display: x.name })),
 ];
 // The exact label the EHR order picker shows, so humans and agents name the same item.
-const uiLabel = (o) => (o.kind === 'imaging' ? `${o.display} (${o.modality}) · LOINC ${o.code}` : o.kind === 'pathology' ? `${o.display} (pathology) · LOINC ${o.code}` : `${o.display} · LOINC ${o.code}`);
+const codeTag = (o) => (o.system === SYSTEMS.cpt ? `CPT ${o.code}` : o.system === SYSTEMS.localOrder ? o.code : `LOINC ${o.code}`);
+const uiLabel = (o) => (o.kind === 'imaging' ? `${o.display} (${o.modality}) · ${codeTag(o)}` : o.kind === 'pathology' ? `${o.display} (pathology) · ${codeTag(o)}` : `${o.display} · ${codeTag(o)}`);
 const LAY = { 'x-ray': 'xr', xray: 'xr', 'x ray': 'xr', radiograph: 'xr', cxr: 'xr chest', 'ct scan': 'ct', 'cat scan': 'ct', mri: 'mr', 'ultrasound': 'us', sonogram: 'us', ekg: 'ecg', 'electrocardiogram': 'ecg', 'blood count': 'cbc', 'metabolic panel': 'cmp', 'cholesterol panel': 'lipid panel', 'doppler': 'us' };
 const expand = (q) => {
   const n = norm(q); const out = new Set([n]);
@@ -121,22 +132,36 @@ export default [
     },
   },
   {
-    name: 'orders_place', title: 'Place a catalogue order through the FHIR write path (dry-run preview by default)', write: true,
-    description: 'Builds the same ServiceRequest the EHR order screen builds (category, LOINC code, priority, reason, encounter, imaging modality/body site; nurse verbal/telephone/protocol order mode with the ordering physician), runs the server dry-run (role, duplicate and safety checks) and returns the exact would-write document. commit:true writes it on this branch and reads it back. Duplicate orders need overrideReason; nothing is overridden silently.',
-    input: { patient: { type: 'string' }, item: { type: 'string', description: 'Catalogue code or exact label (see orders_catalog_search)' }, priority: { type: 'string', enum: ['routine', 'urgent', 'stat', 'asap'] }, reason: { type: 'string' }, encounter: { type: 'string' }, requester: { type: 'string' }, orderMode: { type: 'string', enum: ['verbal', 'telephone', 'protocol'] }, orderingPhysician: { type: 'string' }, overrideReason: { type: 'string' }, idempotencyKey: { type: 'string' }, commit: { type: 'boolean' } },
-    required: ['patient', 'item'], rootCauses: ['RC12', 'RC13'], frictions: ['S11 F4', 'S11 F10', 'S12 F3', 'S12 F7'], example: { patient: '<mrn>', item: '<catalogue code>', priority: 'routine', commit: false },
+    name: 'orders_place', title: 'Place a catalogue or custom order through the FHIR write path (dry-run preview by default)', write: true,
+    description: 'Builds the same ServiceRequest the EHR order screen builds (category, code/system, priority, optional occurrenceDateTime, reason, encounter, imaging modality/body site; nurse verbal/telephone/protocol order mode with the ordering physician), runs the server dry-run (role, duplicate and safety checks) and returns the exact would-write document. Accepts catalogue codes/labels or custom free-text orders (with optional category). commit:true writes it on this branch and reads it back. Duplicate orders need overrideReason; nothing is overridden silently.',
+    input: { patient: { type: 'string' }, item: { type: 'string', description: 'Catalogue code, exact label, or custom order name' }, category: { type: 'string', enum: ['auto', 'laboratory', 'imaging', 'pathology', 'ecg', 'procedure', 'referral'] }, priority: { type: 'string', enum: ['routine', 'urgent', 'stat', 'asap'] }, occurrenceDateTime: { type: 'string', description: 'Optional scheduled/target date (YYYY-MM-DD or ISO-8601)' }, reason: { type: 'string' }, encounter: { type: 'string' }, requester: { type: 'string' }, orderMode: { type: 'string', enum: ['verbal', 'telephone', 'protocol'] }, orderingPhysician: { type: 'string' }, overrideReason: { type: 'string' }, idempotencyKey: { type: 'string' }, commit: { type: 'boolean' } },
+    required: ['patient', 'item'], rootCauses: ['RC12', 'RC13'], frictions: ['S11 F4', 'S11 F10', 'S12 F3', 'S12 F7'], example: { patient: '<mrn>', item: '<catalogue code or custom order>', priority: 'routine', commit: false },
     async handler(a, env) {
       const { pid, pref } = await loadPatient(env, a.patient);
-      const all = ORDERABLE(); const it = all.find((o) => o.code === a.item || uiLabel(o) === a.item) || (() => { const r = all.map((o) => ({ o, s: scoreOf(a.item, [o.display, o.short]).score })).sort((x, y) => y.s - x.s); if (r[0]?.s >= 0.95 && (r.length < 2 || r[1].s < r[0].s)) return r[0].o; return null; })();
-      if (!it) throw new ToolError(`"${a.item}" is not an exact catalogue item. Use orders_catalog_search and pass the code.`, { code: 'not-in-catalogue', status: 422 });
+      const rawItem = String(a.item || '').trim();
+      if (!rawItem) throw new ToolError('item is required.', { code: 'invalid-input', status: 422 });
+      const all = ORDERABLE();
+      const matched = all.find((o) => o.code === rawItem || uiLabel(o) === rawItem || o.display.toLowerCase() === rawItem.toLowerCase())
+        || (() => { const r = all.map((o) => ({ o, s: scoreOf(rawItem, [o.display, o.short]).score })).sort((x, y) => y.s - x.s); if (r[0]?.s >= 0.95 && (r.length < 2 || r[1].s < r[0].s)) return r[0].o; return null; })();
+      const customCode = slugCode(rawItem);
+      if (!matched && !customCode) throw new ToolError('Enter an order including letters or numbers.', { code: 'invalid-input', status: 422 });
+      const it = matched
+        ? (a.category && a.category !== 'auto' ? { ...matched, category: a.category } : matched)
+        : { kind: 'custom', category: inferOrderCategory(rawItem, a.category), code: customCode, system: 'urn:hospital-desktop:custom-order', display: rawItem, custom: true };
       const byMode = orderModeRequired(env.role, 'ServiceRequest');
       if (byMode && (!a.orderMode || !a.orderingPhysician)) throw new ToolError('This role enters orders by verbal/telephone/protocol mode: give orderMode and orderingPhysician (it then waits for the physician\'s co-signature).', { code: 'order-mode-required', status: 422 });
       let enc = a.encounter ? `Encounter/${idFromRef(a.encounter)}` : null;
       if (!enc) { const open = (await env.data.encounters(pid)).filter((e) => e.status === 'in-progress' || (e.period?.start && !e.period?.end)).sort((x, y) => (ctMs(y) ?? 0) - (ctMs(x) ?? 0))[0]; enc = open ? `Encounter/${open.id}` : null; }
-      const doc = { resourceType: 'ServiceRequest', status: 'active', intent: 'order', subject: { reference: pref }, authoredOn: new Date().toISOString(), priority: a.priority || 'routine', requester: { display: byMode ? a.orderingPhysician : (a.requester || `${env.actor.id} (${env.role})`) },
+      let occIso;
+      if (a.occurrenceDateTime) {
+        const rawOcc = String(a.occurrenceDateTime).trim();
+        occIso = /^\d{4}-\d{2}-\d{2}$/.test(rawOcc) ? `${rawOcc}T12:00:00.000Z` : new Date(rawOcc).toISOString();
+      }
+      const doc = { resourceType: 'ServiceRequest', status: 'active', intent: 'order', subject: { reference: pref }, authoredOn: branchNowIso(env.branch), priority: a.priority || 'routine', requester: { display: byMode ? a.orderingPhysician : (a.requester || `${env.actor.id} (${env.role})`) },
+        ...(occIso ? { occurrenceDateTime: occIso } : {}),
         ...(byMode ? { extension: [{ url: 'urn:hospital-desktop:order-mode', valueCode: a.orderMode }, { url: 'urn:hospital-desktop:entered-by', valueString: env.actor.id }] } : {}),
         ...(enc ? { encounter: { reference: enc } } : {}),
-        category: [{ coding: [{ system: 'urn:hospital-desktop:order-category', code: it.category }] }], code: { coding: [{ system: it.system, code: it.code, display: it.display }] },
+        category: [{ coding: [{ system: 'urn:hospital-desktop:order-category', code: it.category }] }], code: { text: it.display, coding: [{ system: it.system, code: it.code, display: it.display }] },
         ...(it.modality ? { bodySite: [{ text: it.bodySite }], orderDetail: [{ coding: [{ system: 'http://dicom.nema.org/resources/ontology/DCM', code: it.modality }] }] } : {}),
         ...(a.reason ? { reasonCode: [{ text: a.reason }] } : {}) };
       if (a.overrideReason) doc.extension = [...(doc.extension || []), { url: 'urn:hospital-desktop:duplicate-override-reason', valueString: a.overrideReason }];
@@ -145,12 +170,12 @@ export default [
       const notes = [enc ? `Linked to ${enc} (${a.encounter ? 'given' : 'the open encounter'})` : 'No open encounter found: the order is not linked to an encounter.'];
       if (env.branch === 'main') return { committed: false, document: doc, existingActive: existing.map((o) => `ServiceRequest/${o.id}`), dryRun: 'not run: this is main (read-only for agents). Re-run with ?branch=<sandbox>.', notes, _patientRef: pref };
       const dry = await env.api('POST', '/fhir/R4/ServiceRequest', { body: doc, dry: true, headers });
-      const preview = { route: `POST /fhir/R4/ServiceRequest?_branch=${env.branch}`, item: { label: uiLabel(it), code: it.code, category: it.category }, dryRunStatus: dry.status, dryRun: dry.body, existingActive: existing.map((o) => ({ ref: `ServiceRequest/${o.id}`, status: o.status, authoredOn: o.authoredOn ?? null })), notes };
+      const preview = { route: `POST /fhir/R4/ServiceRequest?_branch=${env.branch}`, item: { label: it.custom ? it.display : uiLabel(it), code: it.code, system: it.system, category: it.category, custom: Boolean(it.custom) }, dryRunStatus: dry.status, dryRun: dry.body, existingActive: existing.map((o) => ({ ref: `ServiceRequest/${o.id}`, status: o.status, authoredOn: o.authoredOn ?? null, occurrenceDateTime: o.occurrenceDateTime ?? null })), notes };
       if (!a.commit || dry.status >= 300) return { committed: false, preview, document: doc, next: dry.status >= 300 ? 'Resolve the refusal above (e.g. overrideReason for a duplicate) before committing.' : 'Call again with commit:true to place the order.', _patientRef: pref };
       const res = await env.api('POST', '/fhir/R4/ServiceRequest', { body: doc, headers });
       if (res.status >= 300) return { committed: false, preview, status: res.status, error: res.body, _patientRef: pref };
       const back = await env.data.get('ServiceRequest', res.body?.id);
-      return { committed: true, status: res.status, ref: `ServiceRequest/${res.body?.id}`, versionId: back?.meta?.versionId ?? res.body?.meta?.versionId ?? null, readBack: back ? { status: back.status, code: back.code, priority: back.priority, encounter: back.encounter?.reference ?? null, orderMode: (back.extension || []).find((e) => e.url === 'urn:hospital-desktop:order-mode')?.valueCode ?? null } : null, _patientRef: pref };
+      return { committed: true, status: res.status, ref: `ServiceRequest/${res.body?.id}`, versionId: back?.meta?.versionId ?? res.body?.meta?.versionId ?? null, readBack: back ? { status: back.status, code: back.code, category: back.category, priority: back.priority, occurrenceDateTime: back.occurrenceDateTime ?? null, encounter: back.encounter?.reference ?? null, orderMode: (back.extension || []).find((e) => e.url === 'urn:hospital-desktop:order-mode')?.valueCode ?? null } : null, _patientRef: pref };
     },
   },
   {

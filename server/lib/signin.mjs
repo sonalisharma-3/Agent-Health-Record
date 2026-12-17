@@ -107,8 +107,12 @@ export function createEmailSignIn({ store, secret, adminEmails = [], adminPasswo
 
   async function signIn(req, body) {
     const ip = ipOf(req); const wantsAdmin = body?.role === 'admin'; let role = wantsAdmin ? 'administrator' : String(body?.role || '');
-    let email; try { email = await checked(body?.email); } catch (err) { if (err.code === 'bad-email') await record(req, 'bad-email', { email: cleanEmail(body?.email).slice(0, 254) || null, role: wantsAdmin ? 'admin' : role || null }); throw err; }
     if (!wantsAdmin && !PERSON_ROLES.includes(role)) throw new HttpError(422, 'Choose a role');
+    const rawEmail = cleanEmail(body?.email);
+    let email = null;
+    if (wantsAdmin || rawEmail) {
+      try { email = await checked(rawEmail); } catch (err) { if (err.code === 'bad-email') await record(req, 'bad-email', { email: rawEmail.slice(0, 254) || null, role: wantsAdmin ? 'admin' : role || null }); throw err; }
+    }
     if (wantsAdmin) {
       // Checked again here, whatever the page showed: only a listed email may even try.
       if (!admins.has(email) || !adminPasswordHash) { await record(req, 'admin-refused', { email, role: 'admin' }); throw new HttpError(403, 'Admin sign-in failed', 'admin-refused'); }
@@ -117,7 +121,8 @@ export function createEmailSignIn({ store, secret, adminEmails = [], adminPasswo
       fails.delete(`e:${email}`); fails.delete(`i:${ip}`);
     }
     const patient = role === 'patient' ? await pickPatient() : null; const ms = wantsAdmin ? ADMIN_MS : SESSION_MS;
-    const s = { id: hashedId(email), role, pid: patient?.id ?? null, pn: patient?.number ?? null, adm: wantsAdmin, exp: Date.now() + ms };
+    const personId = email ? hashedId(email) : `u-guest-${randomBytes(8).toString('hex')}`;
+    const s = { id: personId, role, pid: patient?.id ?? null, pn: patient?.number ?? null, adm: wantsAdmin, exp: Date.now() + ms };
     await record(req, 'success', { email, role: wantsAdmin ? 'admin' : role, patientNumber: patient?.number ?? null });
     return { status: 200, body: { me: present({ personId: s.id, role, patientId: s.pid, patientNumber: s.pn, admin: wantsAdmin }) }, headers: { 'Set-Cookie': write({ ...read(req), s }) } };
   }

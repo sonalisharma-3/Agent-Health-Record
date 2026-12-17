@@ -1,4 +1,4 @@
-# Agent Health Record v2 (Dec 16)
+# Agent Health Record
 
 One agent-native platform built from the Phase 2 tool layers of four models: Claude Opus 5.5 (innovative brief), Gemini 4 Neon (innovative brief), GPT 6.2 Astra (standard, high reasoning) and Claude Fable 5.2 (standard). All 146 tools they built run in one server. For each job one tool is picked: where several models built a tool for the same job, the version that returns more on the same practice cases is kept (Opus or Neon) and the others are removed; tools that do a different job are all kept. The agent sees **78 tools** on one MCP endpoint (all built by the models; 6 of them combine two model-built tools).
 

@@ -401,7 +401,7 @@ export async function renderChart({ patientId, activity, sub, query, go, render,
       } });
     };
     const times = [...new Set(vitals.map((o) => when(o)))].sort().reverse().slice(0, 12).reverse();
-    const cell = (v, t) => { const o = vitals.find((x) => coding(x.code).code === v.code && when(x) === t); return h('td', { class: `cell ${o ? interp(o) : ''}`.trim(), style: 'cursor:default' }, o ? o.valueQuantity.value : ''); };
+    const cell = (v, t) => { const o = vitals.find((x) => coding(x.code).code === v.code && when(x) === t); return h('td', { class: `cell ${o ? interp(o) : ''}`.trim(), style: 'cursor:default' }, o ? (o.valueQuantity?.value ?? o.valueString ?? o.valueCodeableConcept?.text ?? (o.component?.length ? o.component.map((c) => c.valueQuantity?.value ?? '—').join('/') : '—')) : ''); };
     const flow = times.length ? h('div', { class: 'tablewrap' }, h('table', { class: 'flow', testid: 'vitals-flowsheet' },
       h('thead', {}, h('tr', {}, h('th', {}, 'Vital'), times.map((t, i) => { const set = vitals.filter((o) => when(o) === t); const out = set.every((o) => flagged(o, 'released'));
         return h('th', { class: 'num' }, fmtDateTime(t), h('div', {}, out ? badge('In Patient Portal', 'accent') : null, ' ', btn(out ? 'Hide' : 'Release', { small: true, write: true, perm: ['Observation', '$release'], testid: `vitals-${out ? 'hide' : 'release'}-${times.length - 1 - i}`, title: `${out ? 'Hide this set from' : 'Release this set to'} the portal`, onClick: async () => { for (const o of set) if (flagged(o, 'released') === out) await fhir.release(o, !out); done(out ? 'Vitals hidden from the Patient Portal' : 'Vitals released to the Patient Portal'); } }))); }))),

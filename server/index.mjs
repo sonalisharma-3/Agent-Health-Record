@@ -7,7 +7,6 @@ import zlib from 'node:zlib';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createStore } from './store.mjs';
-import { handleAgentNative } from './agent-native/index.mjs';
 import { openAdapter, migrate, dbConfig, REPO_ROOT } from './db/index.mjs';
 import { createInsApi } from './lib/payer/api.mjs';
 import { createEmailSignIn } from './lib/signin.mjs';
@@ -41,6 +40,8 @@ import { createObjectStore, describeStorage, testStorage } from './lib/storage.m
 import { ROLES, APPS, INSURER_ROLES, permissionFor, logRoleRefusal } from './lib/roles.mjs';
 import { HttpError, readJson, send, requestContext, operationOutcome, errorStatus } from './lib/http.mjs';
 import { migrateVerified } from './lib/pharmacy.mjs';
+import { createCombined } from './agent-native/index.mjs';
+import { createArenaApi } from './lib/arena.mjs'; // combined Agent Health Record (4 models' tool layers)
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
@@ -57,7 +58,7 @@ export { ROLES };
  * and /auth/logout are answered before this rule, and the wallpapers (pictures only) are served so the sign-in screen
  * shows them. Everything else waits for a session.
  */
-export const SIGN_IN_PAGE = new Set(['/', '/index.html', '/desktop.js', '/shared/ui.css', '/shared/context.js', '/shared/fhir.js', '/shared/roles.js', '/auth/roles']);
+export const SIGN_IN_PAGE = new Set(['/', '/index.html', '/desktop.js', '/arena.js', '/arena-data.js', '/arena-runner.js', '/shared/ui.css', '/shared/context.js', '/shared/fhir.js', '/shared/roles.js', '/auth/roles']);
 /** The audit trail is append-only: a single log entry is never changed or deleted through the API. */
 function refuseLogChange(method, p) {
   if (['DELETE', 'PUT', 'PATCH'].includes(method) && /^\/fhir\/R4\/(AuditEvent|TraceStep)(\/|$)/.test(p)) throw new HttpError(405, 'A log entry is never changed or deleted.', 'append-only');
@@ -136,6 +137,8 @@ export function createApp({ store, webRoot = path.join(REPO_ROOT, 'web'), corsOr
   const rpmApi = createRpmApi({ store, fhir });
   const allowed = new Set(corsOrigins);
   // The public addresses this server is reached through (for example the Firebase Hosting link). A request from one of these is from the platform's own pages, not from another site.
+  const arenaApi = createArenaApi({ store, repoRoot: REPO_ROOT, hasAhrMcp: true });
+  const combined = createCombined({ store, fhir, routeApi: (...a) => routeApi(...a), send: (...a) => send(...a), pacsApi, dicomWeb, pathologyApi, slideRoutes, pathologyAnalysis, ecgApi, labApi, pharmacyApi, nursingApi, bedsApi, insApi, ehrApi, cds, rpmApi, patientMessages, get allowed() { return allowed; }, get publicOrigins() { return publicOrigins; } });
   const publicOrigins = new Set(String(process.env.PUBLIC_ORIGINS || '').split(',').map((x) => x.trim().replace(/\/$/, '')).filter(Boolean));
 
   // The action log behind the audit trail (every TraceStep), oldest first.
@@ -186,7 +189,6 @@ export function createApp({ store, webRoot = path.join(REPO_ROOT, 'web'), corsOr
     // /fhir/R5 is the same API in R5: the path becomes /fhir/R4 here, bodies are converted, and send() converts the answer.
     try { await interop.r5(req, url, res); } catch (err) { return send(res, errorStatus(err), operationOutcome(errorStatus(err), err.message), cors); }
     const p = url.pathname;
-    if (p.startsWith('/agent-native/')) return handleAgentNative(req, res, url, { store });
     const isFhir = p === '/fhir/R4' || p.startsWith('/fhir/R4/');
     let ctx = null;
     // Who is asking.
@@ -205,6 +207,7 @@ export function createApp({ store, webRoot = path.join(REPO_ROOT, 'web'), corsOr
         if (req.method === 'POST' && out.status === 200 && ['/auth/signin', '/auth/login', '/auth/demo', '/auth/accept'].includes(p)) warm('sign-in'); // someone is coming in: get the first screens ready
         return send(res, out.status, out.body, { ...cors, ...(out.headers || {}) });
       }
+      if (p === '/api/arena/info' && (req.method === 'GET' || req.method === 'HEAD')) { const out = await arenaApi.handle(req, url); return send(res, out.status, out.body, { ...cors, 'Cache-Control': 'private, no-store' }); }
       refuseLogChange(req.method, p);
       // Admin pages and admin routes do not exist for anyone who is not a signed-in admin.
       if (p === '/admin' || p.startsWith('/admin/')) { const out = signin ? await signin.admin(req, url) : null; if (!out) return send(res, 404, { error: 'Not found' }, cors); if (out.page) return serveStatic(webRoot, url, res); return send(res, out.status, out.raw ? Buffer.from(out.raw) : out.body, { ...cors, ...(out.headers || {}) }); }
@@ -216,7 +219,7 @@ export function createApp({ store, webRoot = path.join(REPO_ROOT, 'web'), corsOr
           throw new HttpError(401, 'Sign in to continue', 'sign-in-required');
         }
       } else if (!(await interop.smart.apply(req, url)))
-      await accounts.apply(req, { needsIdentity: isFhir || p.startsWith('/api/') || p === '/auth/patients' || p.startsWith('/hl7') });
+      await accounts.apply(req, { needsIdentity: isFhir || p.startsWith('/api/') || p === '/auth/patients' || p.startsWith('/hl7') || p.startsWith('/agent-native/_b/astra/') || (process.env.AHR_SINGLE_BUILD === 'astra' && p.startsWith('/agent-native/')) });
       // Insurer roles see only what the hospital sent: the insurance API. No chart, images or other apps by address.
       { const roleNow = req.person && !req.person.operator ? req.person.role : String(req.headers['x-role'] || ''); if (INSURER_ROLES.includes(roleNow) && (isFhir || p.startsWith('/dicom-web') || p.startsWith('/hl7') || p.startsWith('/cds-services') || p.startsWith('/pathology/') || p === '/auth/patients' || (p.startsWith('/api/') && !p.startsWith('/api/ins/') && !['/api/ages', '/api/counters'].includes(p)))) throw new HttpError(403, 'The insurer sees only what the hospital sent, in the Payer Portal', 'forbidden'); }
       // A signed-in patient reads and writes only their own record, on every route.
@@ -319,6 +322,8 @@ export function createApp({ store, webRoot = path.join(REPO_ROOT, 'web'), corsOr
       // Whole-slide tiles and slide info (plan E.2): read-only, logged once per slide open, never decoded here.
       if (p.startsWith('/pathology/slides/')) { const out = await slideRoutes.handle(req, url, await context('api')); return send(res, out.status, out.raw ? Buffer.from(out.raw) : out.body, { ...cors, ...(out.headers || {}) }); }
       if (p.startsWith('/oauth/') || /^\/fhir\/(R5\/)?SubscriptionTopic(\/|$)/.test(p)) { const io = await interop.handle(req, url, { branch: 'main' }, res); if (io?.done) return; if (io) return send(res, io.status, io.body, { ...cors, ...(io.headers || {}) }); throw new HttpError(404, 'Not found'); }
+      if (p.startsWith('/api/arena/')) { await context('api'); const out = await arenaApi.handle(req, url); return send(res, out.status, out.body, { ...cors, 'Cache-Control': 'private, no-store' }); }
+      if (p === '/agent-native' || p.startsWith('/agent-native/')) return combined.handle(req, res, url, cors, await context('api'));
       if (isFhir || p.startsWith('/api/')) {
         await context(isFhir ? 'fhir' : 'api');
         const io = isFhir ? await interop.handle(req, url, ctx, res) : null;

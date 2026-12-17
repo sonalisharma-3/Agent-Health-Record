@@ -46,7 +46,7 @@ const statusBadge = (r) => badge(r.status === 'read' ? 'Read' : r.status === 'dr
 // ---------- Worklist ----------
 let drawWorklist = () => {};
 async function worklist() {
-  let data = await api.get('/api/pacs/worklist', { queue: ui.queue, modality: ui.modality });
+  let data = await api.get('/api/pacs/worklist', { queue: ui.queue, modality: ui.modality, all: '1' });
   let detail = null;
   const tree = h('div', { class: 'tree', testid: 'worklist-tree' });
   const centre = h('div', { class: 'centre' });
@@ -57,12 +57,12 @@ async function worklist() {
 
   function draw() {
     const node = (label, pressed, count, onClick, testid) => h('button', { type: 'button', testid, 'aria-label': `Worklist: ${label}`, 'aria-pressed': String(pressed), onClick }, h('span', {}, label), count ? badge(count, 'accent') : null);
-    const choose = (queue, modality) => async () => { ui.queue = queue; ui.modality = modality; data = await api.get('/api/pacs/worklist', { queue, modality }); draw(); };
+    const choose = (queue, modality) => async () => { ui.queue = queue; ui.modality = modality; data = await api.get('/api/pacs/worklist', { queue, modality, all: '1' }); draw(); };
     clear(tree).append(h('h3', {}, 'Favourites'),
       node('To be reported', ui.queue === 'my' && ui.modality === 'All', data.counts.my, choose('my', 'All'), 'tree-my'),
       h('h3', {}, 'All worklists'), node('All studies', ui.queue === 'all' && ui.modality === 'All', data.counts.all, choose('all', 'All'), 'tree-all'),
       h('h3', {}, 'Reading worklists'), ...MODALITIES.map((m) => node(`Unread ${m}`, ui.modality === m, data.counts.unreadByModality[m] || 0, choose('my', m), `tree-${m.toLowerCase()}`)),
-      h('h3', {}, 'History'), node('Read today', ui.queue === 'read', data.metrics.readToday, async () => { ui.queue = 'read'; ui.modality = 'All'; data = await api.get('/api/pacs/worklist', { queue: 'all', modality: 'All' }); draw(); }, 'tree-history'),
+      h('h3', {}, 'History'), node('Read today', ui.queue === 'read', data.metrics.readToday, async () => { ui.queue = 'read'; ui.modality = 'All'; data = await api.get('/api/pacs/worklist', { queue: 'all', modality: 'All', all: '1' }); draw(); }, 'tree-history'),
       h('h3', {}, 'Archive'), node('Upload studies', false, 0, () => go('#/upload'), 'tree-upload'));
 
     const f = ui.filter.trim().toLowerCase();
@@ -96,7 +96,7 @@ async function worklist() {
     const rep = detail.report;
     info.append(
       h('section', {}, h('h3', {}, 'Request'), kv([['Reason for examination', selectedRow.reason || 'Not given'], ['Case history', detail.history.length ? `${detail.history.length} earlier examination${detail.history.length === 1 ? '' : 's'}` : 'No earlier examinations'], ['Referred by', selectedRow.referrer || 'Not given'], ['Examinations', selectedRow.description], ['Examination comments', selectedRow.reason || '—'], ['Accession number', h('span', { class: 'mono' }, selectedRow.accession)], ['Received', fmtDateTime(selectedRow.receivedAt)]]),
-        h('label', { class: 'field', style: 'margin-top:0.625rem' }, h('span', {}, 'Priority'), h('select', { testid: 'priority-select', 'aria-label': 'Study priority', disabled: view.readOnly || !roleMay('ImagingStudy', 'update'), title: roleMay('ImagingStudy', 'update') ? undefined : reasonFor('ImagingStudy', 'update'), onChange: async (e) => { try { await api.put(`/api/pacs/studies/${selectedRow.id}/priority`, { priority: e.target.value }); undefined; data = await api.get('/api/pacs/worklist', { queue: ui.queue, modality: ui.modality }); await pick(selectedRow.id); } catch (err) { showError(err); } } },
+        h('label', { class: 'field', style: 'margin-top:0.625rem' }, h('span', {}, 'Priority'), h('select', { testid: 'priority-select', 'aria-label': 'Study priority', disabled: view.readOnly || !roleMay('ImagingStudy', 'update'), title: roleMay('ImagingStudy', 'update') ? undefined : reasonFor('ImagingStudy', 'update'), onChange: async (e) => { try { await api.put(`/api/pacs/studies/${selectedRow.id}/priority`, { priority: e.target.value }); undefined; data = await api.get('/api/pacs/worklist', { queue: ui.queue, modality: ui.modality, all: '1' }); await pick(selectedRow.id); } catch (err) { showError(err); } } },
           [['stat', 'STAT'], ['urgent', 'Urgent'], ['routine', 'Routine']].map(([v, t]) => h('option', { value: v, selected: v === selectedRow.priority }, t))))),
       h('section', {}, h('h3', {}, 'Report'), rep ? [kv([['Status', badge(rep.status === 'preliminary' ? 'Draft' : rep.status, rep.status === 'preliminary' ? 'warn' : 'ok')], ['Signed by', rep.resultsInterpreter?.[0]?.display], ['Signed', fmtDateTime(rep.issued)]]), rep.conclusion ? [h('h3', { style: 'margin-top:0.625rem' }, 'Impression'), h('div', { class: 'note-body' }, rep.conclusion)] : null, detail.addenda.length ? h('p', { class: 'muted' }, `${detail.addenda.length} addendum`) : null] : h('p', { class: 'muted' }, 'No report yet.'),
         selectedRow.lock && selectedRow.lock.by !== me() ? h('div', { class: 'banner warn', testid: 'info-locked' }, `Being read by ${selectedRow.lock.by} since ${fmtTime(selectedRow.lock.at)}.`) : null,
@@ -106,7 +106,7 @@ async function worklist() {
   if (ui.selected && !data.rows.some((r) => r.id === ui.selected)) ui.selected = null;
   if (ui.selected) detail = await api.get(`/api/pacs/studies/${ui.selected}`).catch(() => null);
   draw();
-  const timer = setInterval(async () => { try { data = await api.get('/api/pacs/worklist', { queue: ui.queue, modality: ui.modality }); draw(); } catch { /* next tick */ } }, 30000);
+  const timer = setInterval(async () => { try { data = await api.get('/api/pacs/worklist', { queue: ui.queue, modality: ui.modality, all: '1' }); draw(); } catch { /* next tick */ } }, 30000);
   cleanup = () => clearInterval(timer);
   clear(root).append(...[topbar('worklist'), timeStrip(), strip, h('div', { class: 'wl' }, tree, centre, info)].filter(Boolean));
 }
